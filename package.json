@@ -1,6 +1,6 @@
 {
   "name": "pi-rules",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Conditional Rules extension for Pi with Claude Code compatibility",
   "type": "module",
@@ -26,6 +26,11 @@
   "pi": {
     "extensions": [
       "./extensions/pi-rules/index.ts"
+    ]
+  },
+  "piRules": {
+    "sessionFilterContracts": [
+      1
     ]
   }
 }

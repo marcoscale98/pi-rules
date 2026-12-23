@@ -141,6 +141,39 @@ Rules committed together during an agent run are delivered as one ordered batch,
 
 Rules are advisory. They become model context, not security enforcement.
 
+## Optional: Rule policies for workflow agents
+
+`pi-rules` works on its own. If you use [Pi-extensible-workflows](https://github.com/vekexasia/pi-extensible-workflows) (piewf) and want different agents to see different Rules, for example a researcher that gets environment guidance but not commit instructions, add the separate [`pi-rules-piewf`](https://github.com/marcoscale98/pi-rules-piewf) package after installing this one:
+
+```sh
+pi install https://github.com/marcoscale98/pi-rules
+# Optional, with a compatible piewf installation:
+pi install https://github.com/marcoscale98/pi-rules-piewf
+```
+
+Nothing changes for ordinary Pi sessions or for your own session when you do. `pi-rules` itself knows nothing about piewf or roles. It only offers a small, versioned **session filter contract** that an integration can use to narrow the discovered catalog for one session. Setup, configuration, role examples and troubleshooting live in the `pi-rules-piewf` README.
+
+### Session filter contract v1
+
+Integrators (not end users) register one filter per session over Pi's extension event bus (`pi.events`). `pi-rules` listens from the moment it loads, so the integration may register before or after `pi-rules` starts, as long as it does so before the agent runs.
+
+- Channel `pi-rules:session-filter`. The request carries `contract` (a number), `owner` (a label for messages), `filter(identities)` and `reply(result)`.
+- `filter` receives the normalized relative identities (directories and `.md` included) of the **winning** Rules, after trust checks and collision resolution, and returns the identities to keep. An empty array means no Rules. A filter can never add Rules, change their content or bypass conditions, and `pi-rules` keeps its own order.
+- `pi-rules` calls `reply` synchronously with `{ status: "accepted", contract }` or `{ status: "rejected", reason, supported, message }`. No reply means no compatible `pi-rules` is listening.
+- A second registration is rejected (`duplicate`) and the first stays intact. Filters never chain and the last one never wins.
+- A request for an unsupported contract is rejected (`unsupported-contract`) and, because `pi-rules` cannot honour a policy it does not understand, it **disables Rules for that session** and reports an error. A filter that throws or returns something other than an array of strings does the same. An active integration never leaves you with an unrestricted catalog.
+- The registration lives and dies with the session: a teardown drops it and a reload starts clean. The filter is reapplied whenever the catalog is rebuilt.
+
+The contract version is independent of the package version. `package.json` declares the versions this release implements in `piRules.sessionFilterContracts`, which lets an integration check capabilities without comparing version numbers. The full behaviour is in the [specification](specs/pi-rules.md).
+
+## Tested versions
+
+| Release | Pi | Contract |
+| --- | --- | --- |
+| `pi-rules` 1.0.0 | 1.9.0 (peer range unchanged: `<2.0.0`) | session filter v1 |
+
+"Tested" means the automated checks ran against exactly that version. It is not a minimum and not a claim for the rest of the series. You can pin a Git tag or commit, for example `pi install git:github.com/marcoscale98/pi-rules@<tag-or-commit>`; `pi update` never moves a pinned ref, so change it by installing the new ref. No release tag exists yet; tags will be created when a release is published.
+
 ## More information
 
 - [Full specification](specs/pi-rules.md)
@@ -157,20 +190,20 @@ pi --no-extensions --approve -e "$(pwd)/extensions/pi-rules/index.ts"
 
 `--no-extensions` disables auto-discovered extensions; `--approve` trusts project-local Rules for that run.
 
-Run the test suite (includes an offline Pi SDK regression using its faux provider; no remote model calls):
+Run the test suite (includes offline Pi SDK checks using its faux provider; no remote model calls):
 
 ```sh
 npm install
 npm test
 ```
 
-Run the TypeScript check against the globally installed Pi API:
+Run the TypeScript check against the Pi API installed by `npm install` (the dev dependency):
 
 ```sh
 typecheck_config=$(mktemp)
 trap 'rm -f "$typecheck_config"' EXIT
 repo_root=$(pwd)
-pi_root=$(npm root -g)
+pi_root="$repo_root/node_modules"
 cat >"$typecheck_config" <<EOF
 {
   "compilerOptions": {

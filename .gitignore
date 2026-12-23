@@ -19,6 +19,7 @@ package-lock.json
 !/extensions/pi-rules/index.ts
 !/extensions/pi-rules/discovery.ts
 !/extensions/pi-rules/matching.ts
+!/extensions/pi-rules/session-filter.ts
 !/extensions/pi-rules/pi-rules.test.ts
 /specs/**
 !/specs/pi-rules.md
