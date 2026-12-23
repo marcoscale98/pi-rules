@@ -3,6 +3,14 @@ import { relative, resolve } from "node:path";
 import { isReadToolResult, type ExtensionAPI, type ExtensionContext, type MessageRenderOptions, type Theme } from "@earendil-works/pi-coding-agent";
 import { loadRules, type DiscoveryResult } from "./discovery.ts";
 import { canonicalModel, canonicalOs, matchesRule, type Rule } from "./matching.ts";
+import {
+	applySessionFilter,
+	isSessionFilterRequest,
+	SESSION_FILTER_CHANNEL,
+	SESSION_FILTER_CONTRACTS,
+	type SessionFilterRejection,
+	type SessionFilterRequest,
+} from "./session-filter.ts";
 
 
 export interface PiRulesOptions {
@@ -71,8 +79,9 @@ function rendererFor(
 	};
 }
 
-function summary(result: DiscoveryResult, pending: number): string {
-	return `Pi Rules: discovered ${result.discovered}, pending ${pending}, rejected ${result.rejected.length}`;
+function summary(result: DiscoveryResult, pending: number, excluded: number): string {
+	const policy = excluded > 0 ? `, excluded by session filter ${excluded}` : "";
+	return `Pi Rules: discovered ${result.discovered}, pending ${pending}, rejected ${result.rejected.length}${policy}`;
 }
 
 function projectRulesTrusted(ctx: ExtensionContext): boolean {
@@ -82,6 +91,16 @@ function projectRulesTrusted(ctx: ExtensionContext): boolean {
 
 export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOptions = {}): void {
 	let catalog: Rule[] = [];
+	let winners: Rule[] = [];
+	let sessionFilter: SessionFilterRequest | undefined;
+	let blocked: string | undefined;
+	let lastContext: ExtensionContext | undefined;
+	let summaryShown = false;
+	// Rules only commit once every extension has finished session_start, so an integration that registers a session filter
+	// from its own session_start (in any load order) is in place before any Rule can reach the provider.
+	let startupComplete = false;
+	let unsubscribeFilter: (() => void) | undefined;
+	let queuedReports: string[] = [];
 	let pending = new Map<string, PendingRule>();
 	let lastTrusted: boolean | undefined;
 	let pendingMessages = new Set<string>();
@@ -100,6 +119,68 @@ export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOption
 	function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "info"): void {
 		if (ctx.hasUI) ctx.ui.notify(message, type);
 		else if (type === "warning") console.warn(message);
+		else if (type === "error") console.error(message);
+	}
+
+	function reportError(message: string): void {
+		if (lastContext) notify(lastContext, message, "error");
+		else queuedReports.push(message);
+	}
+
+	// The catalog is the discovered winners narrowed by the session filter, in discovery order. Never unrestricted on failure.
+	function refreshCatalog(): void {
+		if (blocked !== undefined || !lastDiscovery) {
+			// Before the first discovery there are no winners to offer a filter; it is applied once they exist.
+			catalog = [];
+		} else if (!sessionFilter) {
+			catalog = winners;
+		} else {
+			const outcome = applySessionFilter(winners, sessionFilter.filter);
+			if (outcome.ok) {
+				catalog = outcome.rules;
+			} else {
+				catalog = [];
+				blocked = `Pi Rules disabled for this session: the session filter from ${sessionFilter.owner} failed (${outcome.message}). Fix or remove the integration that registered it.`;
+				reportError(blocked);
+			}
+		}
+	}
+
+	function handleFilterRequest(data: unknown): void {
+		if (!isSessionFilterRequest(data)) return;
+		const reject = (reason: SessionFilterRejection, message: string) => {
+			try {
+				data.reply({ status: "rejected", reason, supported: SESSION_FILTER_CONTRACTS, message });
+			} catch {
+				// A failing reply handler is the integration's problem; the registration stays rejected.
+			}
+		};
+		if (sessionFilter || blocked !== undefined) {
+			reject("duplicate", `pi-rules accepts one session filter per session; ${sessionFilter?.owner ?? "an earlier request"} already holds it.`);
+			return;
+		}
+		if (!SESSION_FILTER_CONTRACTS.includes(data.contract)) {
+			blocked = `Pi Rules disabled for this session: ${data.owner} requires session filter contract v${data.contract}, but this pi-rules supports v${SESSION_FILTER_CONTRACTS.join(", v")}. Update pi-rules or the integration so both share a contract version.`;
+			refreshCatalog();
+			reportError(blocked);
+			reject("unsupported-contract", blocked);
+			return;
+		}
+		sessionFilter = data;
+		try {
+			data.reply({ status: "accepted", contract: data.contract });
+		} catch {
+			// The filter stays registered even if the acknowledgement handler fails.
+		}
+		refreshCatalog();
+		if (lastContext && lastDiscovery) {
+			const pendingCount = reconcilePending(lastContext);
+			if (summaryShown) notify(lastContext, summary(lastDiscovery, pendingCount, winners.length - catalog.length));
+		}
+	}
+
+	function subscribeToFilterRequests(): void {
+		if (!unsubscribeFilter) unsubscribeFilter = pi.events.on(SESSION_FILTER_CHANNEL, handleFilterRequest);
 	}
 
 	function activeRuleIdentities(ctx: ExtensionContext): Set<string> {
@@ -170,6 +251,7 @@ export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOption
 
 	function flushPending(ctx: ExtensionContext): number {
 		reconcilePending(ctx);
+		if (!startupComplete) return 0;
 		const candidates = [...pending.values()].map(({ rule }) => rule);
 		pending = new Map();
 		updatePendingWidget(ctx);
@@ -199,6 +281,7 @@ export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOption
 	async function promptRules(ctx: ExtensionContext): Promise<Rule[]> {
 		await ensureCatalog(ctx);
 		reconcilePending(ctx);
+		if (!startupComplete) return [];
 		const identities = activeRuleIdentities(ctx);
 		const rules = [...pending.values()]
 			.filter(({ rule }) => !identities.has(rule.identity) && !pendingMessages.has(rule.identity))
@@ -213,7 +296,9 @@ export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOption
 		if (promptHandlers.has(identity)) return;
 		promptHandlers.add(identity);
 		promptHandlerCount++;
-		pi.on("before_agent_start", async (_event, ctx) => {
+		pi.on("before_agent_start", async (event, ctx) => {
+			// Pi 1.2+ also emits this for a run an extension starts with sendMessage(); agent_start commits those as one batch.
+			if ((event as { messageType?: string }).messageType === "custom") return;
 			if (!promptCandidates) {
 				promptCandidates = await promptRules(ctx);
 				promptInvocation = 0;
@@ -239,13 +324,18 @@ export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOption
 			trusted,
 			piAgentDir: options.agentDir ?? (options.homeDir === undefined ? environment.PI_CODING_AGENT_DIR : undefined),
 		});
-		catalog = lastDiscovery.rules;
-		for (const rule of catalog) registerPromptHandler(rule.identity);
+		winners = lastDiscovery.rules;
+		refreshCatalog();
+		// Handlers are per winner so a filter registered later never needs a new handler; excluded Rules are never candidates.
+		for (const rule of winners) registerPromptHandler(rule.identity);
 		for (const warning of lastDiscovery.rejected) {
 			notify(ctx, `Pi Rule skipped (${warning.path}): ${warning.message}`, "warning");
 		}
 		const pendingCount = reconcilePending(ctx);
-		if (showSummary) notify(ctx, summary(lastDiscovery, pendingCount));
+		if (showSummary) {
+			summaryShown = true;
+			notify(ctx, summary(lastDiscovery, pendingCount, winners.length - catalog.length));
+		}
 		return pendingCount;
 	}
 
@@ -254,12 +344,39 @@ export default function registerPiRules(pi: ExtensionAPI, options: PiRulesOption
 		if (!lastDiscovery || lastTrusted !== trusted) await discover(ctx, false);
 	}
 
+	subscribeToFilterRequests();
+
+	// Pi emits resources_discover after every session_start handler has finished.
+	pi.on("resources_discover", async () => {
+		startupComplete = true;
+	});
+
 	pi.on("session_start", async (event, ctx) => {
+		startupComplete = false;
+		lastContext = ctx;
+		subscribeToFilterRequests();
+		for (const message of queuedReports.splice(0)) notify(ctx, message, "error");
 		pending = new Map();
 		pendingMessages.clear();
 		promptCandidates = undefined;
 		promptInvocation = 0;
 		await discover(ctx, event.reason === "startup" || event.reason === "reload");
+	});
+
+	pi.on("session_shutdown", async () => {
+		unsubscribeFilter?.();
+		unsubscribeFilter = undefined;
+		sessionFilter = undefined;
+		blocked = undefined;
+		catalog = [];
+		winners = [];
+		lastDiscovery = undefined;
+		lastContext = undefined;
+		queuedReports = [];
+		summaryShown = false;
+		startupComplete = false;
+		pending = new Map();
+		pendingMessages.clear();
 	});
 
 	pi.on("model_select", async (event, ctx) => {

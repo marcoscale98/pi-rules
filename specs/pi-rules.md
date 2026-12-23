@@ -113,8 +113,8 @@ The first version will deliberately avoid file watching, content revision tracki
 - The fake API will be declared with TypeScript's `satisfies ExtensionAPI`, not cast from an untyped object, so changes to Pi's extension contract fail typechecking.
 - Automated tests will use Node 26's built-in `node:test` runner and native TypeScript type stripping. The root package manifest will declare Pi package metadata, runtime dependencies, and the test script; no root TypeScript configuration or third-party test framework will be added.
 - The automated test command will be `node --test extensions/pi-rules/*.test.ts`.
-- Because native type stripping does not typecheck, a separate TypeScript check is mandatory in the current supported setup. It will resolve the globally installed Pi package through `npm root -g`, use bundler-style module resolution, and skip dependency declaration checking while still checking extension and test code.
-- The typecheck command will use `tsc --noEmit`, target modern ECMAScript, set `--baseUrl "$(npm root -g)"`, and include `--skipLibCheck`. The checked fake must continue to satisfy the real installed `ExtensionAPI`.
+- Because native type stripping does not typecheck, a separate TypeScript check is mandatory in the current supported setup. It will resolve the Pi package installed as the development dependency in `node_modules`, use bundler-style module resolution, and skip dependency declaration checking while still checking extension and test code.
+- The typecheck command will use `tsc --noEmit`, target modern ECMAScript, map the Pi package through `paths` (the README shows the temporary configuration), and include `--skipLibCheck`. The checked fake must continue to satisfy the real installed `ExtensionAPI`.
 - The TypeScript code must stay within syntax that Node's native type stripping can execute directly.
 - Discovery tests will cover user and project sources, ancestor traversal, recursive Markdown discovery, symlinks, deterministic ordering, trust gating, and relative-path collision identity.
 - Precedence tests will cover nearest-project dominance, Pi-native dominance at equal scope, project-over-user behavior, and collision resolution before condition evaluation.
@@ -127,6 +127,32 @@ The first version will deliberately avoid file watching, content revision tracki
 - Reload tests will verify catalog refresh for new Rules while confirming that active Rules are neither diffed nor revised.
 - Invalid configuration tests will verify fail-closed behavior and warning emission without crashing the session.
 - Prior art includes Pi's bundled Claude Rules example for extension lifecycle integration and the inspected Claude Code implementation for successful-read triggers, nested-memory message shape, and `Loaded <path>` rendering.
+
+## Session Filter Contract
+
+`pi-rules` 1.0.0 lets an integration narrow the Rule catalog for one session without knowing anything about the integration. The motivating consumer is `pi-rules-piewf`, which applies role policies to Pi-extensible-workflows agents, but nothing here mentions piewf, roles or selector syntax.
+
+- **Scope.** One filter per session. Ordinary sessions, and sessions where nobody registers, are unchanged.
+- **Transport.** Pi's public extension event bus, channel `pi-rules:session-filter`. The contract does not depend on the transport. `pi-rules` subscribes while its factory runs, so the integration can register from its own `session_start` regardless of load order. Pi creates a separate bus per session, so concurrent sessions in one process cannot see each other's registrations.
+- **Request.** `{ contract: number, owner: string, filter(identities), reply(result) }`. `identities` are the normalized relative paths (directories and `.md` included) of the winning Rules, in catalog order, offered only after trust checks and collision resolution. Before the first discovery nothing is offered; the filter runs when the winners exist. `filter` returns the identities to keep. An empty array keeps nothing and is not the same as having no filter.
+- **Result.** `pi-rules` keeps the Rules whose identities were returned, in its own order. Identities it did not offer are ignored. The filter cannot add Rules, change content, reveal a lower-priority source or bypass OS, model and read conditions. It is reapplied whenever the catalog is rebuilt (startup, reload, trust changes), pending Rules of excluded identities are dropped, and an excluded Rule never activates, including after model changes, compaction and branch changes.
+- **Reply.** Delivered synchronously before the request returns: `{ status: "accepted", contract }`, or `{ status: "rejected", reason: "duplicate" | "unsupported-contract" | "invalid-request", supported, message }`. A request with the wrong shape is ignored. No reply means that no compatible `pi-rules` is listening.
+- **Duplicates.** A second request is rejected with `duplicate` and the first registration stays in force. There is no chaining and the last registration never wins.
+- **Fail closed.** If a request names a contract `pi-rules` does not implement, or the registered filter throws or returns something that is not an array of strings, `pi-rules` shows an error naming the remedy and offers no Rules for the rest of the session. It never falls back to the unrestricted catalog.
+- **Lifetime.** The registration belongs to the session. `session_shutdown` drops it and stops listening, and a reload starts without it.
+- **Startup hold.** Rules are committed to a session only after every extension has finished `session_start` (Pi then emits `resources_discover`), so a turn started by any extension during startup, in any load order, cannot commit Rules before a filter registered from another extension's `session_start` is in place. A run that an extension starts with `sendMessage()` is handled like any other agent start: one batch at `agent_start`.
+- **Summary.** When a filter excludes Rules the startup summary adds `excluded by session filter N`.
+- **Versioning.** The supported contract versions are in `package.json` under `piRules.sessionFilterContracts` (currently `[1]`). They are independent of the package version. A breaking change needs a new contract version, and compatibility only requires one shared version.
+
+Tests for this behaviour use the existing integration harness (now with a working event bus) and a real Pi session with the faux provider that loads the extension in both orders and with concurrent sessions. They assert which Rule messages appear in the session, not how discovery works internally.
+
+### Release record
+
+| Package | Version | Pi | Contract |
+| --- | --- | --- | --- |
+| `pi-rules` | 1.0.0 | 1.9.0 | session filter v1 |
+
+The Pi version is the one the checks ran against, not a minimum or a series claim.
 
 ## Out of Scope
 
